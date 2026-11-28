@@ -1,0 +1,61 @@
+services:
+  center:
+    build: .
+    image: faultlog-relay:latest
+    command: ["python", "-m", "center"]
+    environment:
+      CENTER_LISTEN_HOST: "0.0.0.0"
+      CENTER_LISTEN_PORT: "9100"
+    expose:
+      - "9100"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9100),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  relay:
+    build: .
+    image: faultlog-relay:latest
+    command: ["python", "-m", "relay"]
+    depends_on:
+      center:
+        condition: service_healthy
+    environment:
+      RELAY_LISTEN_HOST: "0.0.0.0"
+      RELAY_LISTEN_PORT: "9000"
+      RELAY_STATS_PORT: "9090"
+      CENTER_HOST: "center"
+      CENTER_PORT: "9100"
+      RELAY_BUF_LIMIT: "65536"
+    ports:
+      - "9000:9000"
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9090/health',2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  web:
+    build: .
+    image: faultlog-relay:latest
+    command: ["python", "-m", "webapp.app"]
+    depends_on:
+      relay:
+        condition: service_healthy
+    environment:
+      RELAY_HOST: "relay"
+      RELAY_PORT: "9000"
+      RELAY_STATS_URL: "http://relay:9090"
+      WEB_PORT: "8080"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/',3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s

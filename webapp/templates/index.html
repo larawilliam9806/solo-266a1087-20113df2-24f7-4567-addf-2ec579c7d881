@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>故障日志 TCP 中继联调台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>故障日志 TCP 中继 · 联调台</h1>
+  <p class="sub">门店发完即 half-close，中心经中继回传进度与整包 SHA-256 回执；
+    每方向用户态缓存上限 <strong>{{ buf_limit_hint }}</strong></p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>1. 试传参数</h2>
+    <form id="run-form">
+      <div class="grid">
+        <label>内置日志包大小
+          <select name="size">
+            {% for s in sizes %}
+            <option value="{{ s }}" {% if s == 1048576 %}selected{% endif %}>
+              {{ (s / 1024) | round(0) | int }} KiB
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>中心慢读（每读 8 KiB 睡眠毫秒）
+          <input name="slow_ms" type="number" min="0" step="10" value="0">
+        </label>
+        <label>中心异常：读到 N 字节后 RST（0=关闭）
+          <input name="center_abort_after" type="number" min="0" step="1024" value="0">
+        </label>
+        <label>门店异常：发到 N 字节后 RST（0=关闭）
+          <input name="store_abort_after" type="number" min="0" step="1024" value="0">
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" id="run-btn">开始试传</button>
+        <span class="hint">提示：把慢读调到 20~100ms，可观察发送停滞期间仍持续收到中心进度。</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>2. 发送端实收进度与回执</h2>
+    <div class="status-row">
+      <span class="badge" id="job-state">空闲</span>
+      <span id="job-id" class="mono"></span>
+    </div>
+
+    <div class="bars">
+      <div class="bar-block">
+        <div class="bar-label">
+          <span>本地已发送（uploader write）</span>
+          <span class="mono" id="send-pct">0%</span>
+        </div>
+        <div class="bar"><div class="fill send" id="send-fill"></div></div>
+        <div class="mono small" id="send-detail">0 / 0 字节</div>
+      </div>
+      <div class="bar-block">
+        <div class="bar-label">
+          <span>中心确认进度（发送端实收 progress）</span>
+          <span class="mono" id="ack-pct">0%</span>
+        </div>
+        <div class="bar"><div class="fill ack" id="ack-fill"></div></div>
+        <div class="mono small" id="ack-detail">0 / 0 字节</div>
+      </div>
+    </div>
+
+    <div id="receipt-box" class="receipt hidden">
+      <h3>回执</h3>
+      <table>
+        <tr><td>中心 SHA-256</td><td class="mono" id="r-sha"></td></tr>
+        <tr><td>本地 SHA-256</td><td class="mono" id="r-local"></td></tr>
+        <tr><td>摘要核对</td><td id="r-match"></td></tr>
+        <tr><td>包大小</td><td class="mono" id="r-size"></td></tr>
+      </table>
+    </div>
+
+    <div id="error-box" class="error hidden"></div>
+
+    <h3>事件流（相对秒）</h3>
+    <pre id="event-log" class="event-log"></pre>
+  </section>
+
+  <section class="card">
+    <h2>3. 中继实时观测（每 1s 刷新）</h2>
+    <div class="status-row">
+      <span class="badge" id="relay-state">未知</span>
+      <span class="small">累计会话 <span id="total-sessions">-</span>
+        ，失败 <span id="total-failed">-</span>
+        ，活动 <span id="active-count">-</span></span>
+    </div>
+    <pre id="relay-detail" class="event-log"></pre>
+  </section>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
