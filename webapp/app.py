@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import deque
+from collections.abc import Iterator
 
 from flask import (
     Flask,
@@ -19,7 +20,6 @@ from flask import (
     jsonify,
     render_template,
     request,
-    stream_with_context,
 )
 
 app = Flask(__name__)
@@ -34,25 +34,99 @@ SIZE_CHOICES = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
 
 
 class Job:
-    """一次试传任务：封装 uploader 子进程与事件总线。"""
+    """一次试传任务：封装 uploader 子进程与事件总线。
+
+    - 每条事件带单调递增 seq，只保留最近 MAX_EVENTS 条（满了淘汰最老），
+      网页读得再慢也不会反压上传器子进程；
+    - 随事件滚动维护状态快照（已发送量、中心确认量、本地摘要、回执、
+      错误、最终结果），网页落后到漏看已淘汰事件时凭快照一次恢复。
+    """
 
     def __init__(self, job_id: str, params: dict):
         self.id = job_id
         self.params = params
-        self.events: deque[dict] = deque(maxlen=MAX_EVENTS)
+        self.events: "deque[dict]" = deque(maxlen=MAX_EVENTS)
+        self.pushed = 0                 # 已推送事件总数（含已淘汰）
         self.cond = threading.Condition()
         self.finished = False
         self.returncode: int | None = None
         self.started_at = time.time()
         self.ended_at: float | None = None
         self.proc: subprocess.Popen | None = None
+        self.state: dict = {
+            "total": 0,
+            "sent": 0,
+            "ack": 0,
+            "local_sha256": None,
+            "receipt": None,
+            "error": None,
+            "done": None,
+        }
 
     def push(self, event: dict) -> None:
         event = dict(event)
         event["t"] = round(time.time() - self.started_at, 3)
         with self.cond:
+            self.pushed += 1
+            event["seq"] = self.pushed
             self.events.append(event)
+            self._absorb(event)
             self.cond.notify_all()
+
+    def _absorb(self, event: dict) -> None:
+        """把事件折算进状态快照；快照只增不减，绝不回退。"""
+        st = self.state
+        etype = event.get("type")
+        if etype == "prepared":
+            st["total"] = event.get("size") or st["total"]
+            st["local_sha256"] = event.get("local_sha256") \
+                or st["local_sha256"]
+        elif etype == "sending":
+            st["sent"] = max(st["sent"], int(event.get("sent", 0)))
+            st["total"] = event.get("total") or st["total"]
+        elif etype == "sent":
+            st["sent"] = max(st["sent"], int(event.get("bytes", 0)))
+        elif etype == "progress":
+            st["ack"] = max(st["ack"], int(event.get("ack", 0)))
+            st["total"] = event.get("total") or st["total"]
+        elif etype == "receipt":
+            st["receipt"] = {
+                "sha256": event.get("sha256"),
+                "local_sha256": event.get("local_sha256"),
+                "size": event.get("size"),
+                "digest_match": bool(event.get("digest_match")),
+            }
+            if event.get("size"):
+                st["ack"] = max(st["ack"], int(event["size"]))
+        elif etype == "error":
+            st["error"] = {
+                "stage": event.get("stage"),
+                "message": event.get("message", ""),
+            }
+        elif etype == "store_aborted":
+            st["error"] = {
+                "stage": "store",
+                "message": f"门店在发出 {event.get('at')} 字节后主动 RST"
+                           "（模拟异常断开）",
+            }
+        elif etype == "done":
+            st["done"] = {
+                "ok": bool(event.get("ok")),
+                "reason": event.get("reason"),
+            }
+
+    def oldest_seq(self) -> int:
+        """当前保留的最老事件 seq；比它小的事件已被淘汰。"""
+        return self.pushed - len(self.events) + 1 \
+            if self.events else self.pushed + 1
+
+    def snapshot(self) -> dict:
+        """状态快照 + 事件游标，供 resync / end / 轮询接口使用。"""
+        return {
+            "seq": self.pushed,
+            "dropped": self.pushed - len(self.events),
+            **self.state,
+        }
 
     def finish(self, returncode: int | None) -> None:
         with self.cond:
@@ -149,13 +223,64 @@ def get_job(job_id: str) -> Response:
         return jsonify({"error": "任务不存在"}), 404
     with job.cond:
         events = list(job.events)
+        state = job.snapshot()
     return jsonify({
         "job_id": job.id,
         "params": job.params,
         "finished": job.finished,
         "returncode": job.returncode,
+        "state": state,
         "events": events,
     })
+
+
+def _sse(event: str, data: dict, event_id: int | None = None) -> str:
+    head = f"id: {event_id}\n" if event_id is not None else ""
+    return (f"{head}event: {event}\n"
+            f"data: {json.dumps(data, ensure_ascii=False)}\n\n")
+
+
+def job_event_stream(job: Job,
+                     last_event_id: int | None = None) -> Iterator[str]:
+    """按 seq 顺序输出一条连接的 SSE 帧。
+
+    - 每条 upload 事件按 seq 逐条投递，恰好一次；
+    - 游标落在已淘汰区域（网页落后太多）时，先补一帧 resync 状态快照，
+      再从仍保留的最老事件续传；
+    - 任务结束后，必须等保留事件全部交付才发 end 停流，
+      保证最终结果（回执 / 失败原因）先到达网页。
+    """
+    next_seq = 1 if last_event_id is None else max(1, last_event_id + 1)
+    while True:
+        with job.cond:
+            resync = None
+            if next_seq < job.oldest_seq():
+                resync = job.snapshot()
+                next_seq = job.oldest_seq()
+            batch = [ev for ev in job.events if ev["seq"] >= next_seq]
+            if not batch and resync is None and not job.finished:
+                # 无新事件：挂起等待，超时后走心跳，绝不忙等。
+                job.cond.wait(timeout=15)
+                if next_seq < job.oldest_seq():
+                    resync = job.snapshot()
+                    next_seq = job.oldest_seq()
+                batch = [ev for ev in job.events if ev["seq"] >= next_seq]
+            finished = job.finished
+            returncode = job.returncode
+            newest = job.pushed
+            end_state = job.snapshot() if finished else None
+
+        if resync is not None:
+            # resync 不带 id：重连后仍需从游标处续传保留事件。
+            yield _sse("resync", resync)
+        for ev in batch:
+            next_seq = ev["seq"] + 1
+            yield _sse("upload", ev, event_id=ev["seq"])
+        if finished and next_seq > newest:
+            # 保留事件（含回执/失败原因）已全部交付，才允许停流。
+            yield _sse("end", {"returncode": returncode, "state": end_state})
+            return
+        yield ": keepalive\n\n"
 
 
 @app.get("/api/jobs/<job_id>/stream")
@@ -163,26 +288,16 @@ def stream_job(job_id: str) -> Response:
     job = JOBS.get(job_id)
     if job is None:
         return jsonify({"error": "任务不存在"}), 404
+    last_id_raw = request.headers.get("Last-Event-ID")
+    try:
+        last_event_id = int(last_id_raw) if last_id_raw else None
+    except ValueError:
+        last_event_id = None
 
-    @stream_with_context
-    def generate():
-        sent = 0
-        while True:
-            with job.cond:
-                events = list(job.events)
-                if not events and not job.finished:
-                    job.cond.wait(timeout=15)
-                    events = list(job.events)
-            for event in events[sent:]:
-                sent += 1
-                yield f"event: upload\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if job.finished:
-                yield (f"event: end\ndata: {json.dumps({'returncode': job.returncode})}\n\n")
-                return
-            # 心跳，避免代理空闲断连。
-            yield ": keepalive\n\n"
-
-    return Response(generate(), mimetype="text/event-stream",
+    # 事件流生成器不依赖请求上下文（Last-Event-ID 已提前取出），
+    # 可被任意线程安全消费。
+    return Response(job_event_stream(job, last_event_id),
+                    mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache",
                              "X-Accel-Buffering": "no"})
 

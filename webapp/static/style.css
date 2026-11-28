@@ -145,3 +145,4 @@ button:disabled { opacity: .5; cursor: wait; }
 .event-log .ev-progress { color: var(--green); }
 .event-log .ev-error, .event-log .ev-store_aborted { color: var(--red); }
 .event-log .ev-receipt { color: var(--amber); }
+.event-log .ev-resync { color: var(--amber); font-style: italic; }

@@ -138,12 +138,10 @@ class RelaySide(asyncio.Protocol):
         except (RuntimeError, OSError) as exc:
             self.session.fail(f"写 {dst.side_name} 侧失败: {exc!r}")
             return
-        # write 可能已使传输缓冲越过高水位，后续数据走慢路径入队。
-        if dst.backpressured() and not self.reading_paused:
-            self.transport.pause_reading()
-            self.reading_paused = True
-            if DEBUG:
-                log.debug("%s 暂停读取（目的传输达高水位）", self.side_name)
+        # 此处绝不暂停读取：若本次 write 使目的传输越过高水位，下一批
+        # data_received 会走慢路径入队，并在队列非空时暂停——pump 排空
+        # 后一定会恢复读取。空队列暂停没有任何恢复路径，会让源端永远
+        # 阻塞在 drain 里（死锁）。
 
     def eof_received(self) -> bool:
         # 返回 True：保持传输打开，仅 half-close 本侧写方向，

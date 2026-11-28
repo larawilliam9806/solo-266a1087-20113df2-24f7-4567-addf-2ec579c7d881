@@ -28,6 +28,7 @@ from relay.core import (  # noqa: E402
     READ_CHUNK,
     RelayServer,
     RelaySession,
+    RelaySide,
     SessionRegistry,
 )
 from webapp.payload import builtin_log  # noqa: E402
@@ -299,6 +300,84 @@ class RelayE2ETest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(sess, "中心不可达时会话未标记 failed")
         relay_srv.close()
         await relay_srv.wait_closed()
+
+
+class RelayBackpressureUnitTest(unittest.IsolatedAsyncioTestCase):
+    """背压暂停/恢复配对的确定性回归测试。
+
+    历史缺陷：快路径写出使目的端越过高水位后，在“空队列”状态下
+    pause_reading；而恢复读取只发生在 pump 排空队列时——空队列的
+    暂停永远无人恢复，源端永远阻塞在 drain 里（慢读场景下上传死锁）。
+    """
+
+    class FakeTransport:
+        def __init__(self) -> None:
+            self.buf_size = 0
+            self.paused = False
+            self.resumed = False
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+            self.buf_size += len(data)
+
+        def get_write_buffer_size(self) -> int:
+            return self.buf_size
+
+        def is_closing(self) -> bool:
+            return False
+
+        def pause_reading(self) -> None:
+            self.paused = True
+
+        def resume_reading(self) -> None:
+            self.resumed = True
+
+        def set_write_buffer_limits(self, high: int, low: int) -> None:
+            pass
+
+        def abort(self) -> None:
+            pass
+
+    async def test_fast_path_pause_always_gets_resumed(self) -> None:
+        loop = asyncio.get_running_loop()
+        registry = SessionRegistry(loop)
+        session = registry.create()
+        client_side = RelaySide(session, "client")
+        center_side = RelaySide(session, "center")
+        session.client = client_side
+        session.center = center_side
+        session.state = "open"
+        client_t = self.FakeTransport()
+        center_t = self.FakeTransport()
+        client_side.transport = client_t
+        center_side.transport = center_t
+
+        # 目的端缓冲距高水位仅 1 字节：快路径 write 后立刻越限。
+        center_t.buf_size = BUF_LIMIT - 1
+        client_side.data_received(b"x" * 8)
+        # 快路径直接写出，且绝不暂停读取（队列仍为空）。
+        self.assertEqual(center_t.writes, [b"x" * 8])
+        self.assertFalse(client_t.paused, "空队列时不得暂停读取")
+        self.assertFalse(client_side.reading_paused)
+        self.assertEqual(len(session.dir_client_to_center.buf), 0)
+
+        # 目的端已背压：下一批数据走慢路径入队，此时（队列非空）才暂停。
+        client_side.data_received(b"y" * 8)
+        self.assertTrue(client_t.paused)
+        self.assertEqual(len(session.dir_client_to_center.buf), 8)
+
+        # 目的端排空缓冲（asyncio 此时会回调 resume_writing）：
+        # pump 被唤醒、排空队列后必须恢复源端读取。
+        center_t.buf_size = 0
+        center_side.resume_writing()
+        deadline = loop.time() + 3
+        while not client_t.resumed and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertTrue(client_t.resumed, "pump 排空队列后未恢复读取")
+        self.assertFalse(client_side.reading_paused)
+        self.assertEqual(center_t.writes, [b"x" * 8, b"y" * 8])
+        session.fail("test cleanup")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@
 stdout 每行输出一个 JSON 事件，Flask 页面实时消费：
   connecting, connected, sending, sent, store_aborted,
   progress, receipt, error, done
+
+receipt 事件同时携带中心回执摘要与本地摘要，done 事件在失败时
+携带实际错误原因（reason），网页可直接展示。
 """
 
 from __future__ import annotations
@@ -37,14 +40,29 @@ async def upload(args: argparse.Namespace) -> int:
     emit({"type": "prepared", "size": len(payload),
           "local_sha256": local_digest})
 
+    last_error: str | None = None
+
+    def fail(stage: str, message: str) -> None:
+        nonlocal last_error
+        last_error = message
+        emit({"type": "error", "stage": stage, "message": message})
+
+    def done(ok: bool, reason: str | None = None) -> None:
+        event: dict = {"type": "done", "ok": ok}
+        if not ok:
+            # 失败时给出实际错误原因，供网页直接展示。
+            event["reason"] = reason or last_error or "未知原因"
+        emit(event)
+
     emit({"type": "connecting", "relay_host": args.relay_host,
           "relay_port": args.relay_port})
     try:
         reader, writer = await asyncio.open_connection(
             args.relay_host, args.relay_port)
     except OSError as exc:
-        emit({"type": "error", "stage": "connect", "message": repr(exc)})
-        emit({"type": "done", "ok": False})
+        fail("connect",
+             f"无法连接中继 {args.relay_host}:{args.relay_port}: {exc!r}")
+        done(False)
         return 1
     emit({"type": "connected"})
 
@@ -68,8 +86,7 @@ async def upload(args: argparse.Namespace) -> int:
                 emit({"type": "store_aborted", "at": sent})
                 # 模拟门店异常：直接 RST，不发 FIN。
                 writer.transport.abort()
-                emit({"type": "done", "ok": False,
-                      "reason": "store_aborted"})
+                done(False, f"门店在发出 {sent} 字节后主动 RST（模拟异常断开）")
                 return 2
 
         # 发完即关闭发送方向（half-close），接收方向继续等回执。
@@ -85,8 +102,7 @@ async def upload(args: argparse.Namespace) -> int:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                emit({"type": "error", "stage": "decode",
-                      "message": line.decode("utf-8", "replace")[:200]})
+                fail("decode", line.decode("utf-8", "replace")[:200])
                 continue
             mtype = msg.get("type")
             if mtype == "progress":
@@ -97,23 +113,21 @@ async def upload(args: argparse.Namespace) -> int:
                 ok = msg.get("sha256") == local_digest \
                     and msg.get("size") == len(payload)
                 emit({"type": "receipt", "sha256": msg.get("sha256"),
+                      "local_sha256": local_digest,
                       "size": msg.get("size"), "digest_match": ok})
                 break
             elif mtype == "error":
-                emit({"type": "error", "stage": "center",
-                      "message": msg.get("message", "")})
+                fail("center", msg.get("message", ""))
                 break
             else:
-                emit({"type": "error", "stage": "protocol",
-                      "message": f"未知消息: {msg}"})
+                fail("protocol", f"未知消息: {msg}")
                 break
 
         if not got_receipt:
             # 流被对端提前结束（异常断开等）。
             if writer.is_closing() or reader.at_eof():
-                emit({"type": "error", "stage": "receive",
-                      "message": "连接在收到回执前关闭（对端可能异常断开）"})
-            emit({"type": "done", "ok": False})
+                fail("receive", "连接在收到回执前关闭（对端可能异常断开）")
+            done(False)
             return 1
 
         writer.close()
@@ -121,15 +135,15 @@ async def upload(args: argparse.Namespace) -> int:
             await writer.wait_closed()
         except (ConnectionError, OSError):
             pass
-        emit({"type": "done", "ok": True})
+        done(True)
         return 0
     except (ConnectionError, OSError) as exc:
-        emit({"type": "error", "stage": "transfer", "message": repr(exc)})
+        fail("transfer", repr(exc))
         try:
             writer.transport.abort()
         except Exception:
             pass
-        emit({"type": "done", "ok": False})
+        done(False)
         return 1
 
 
@@ -156,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(upload(args))
     except KeyboardInterrupt:
         emit({"type": "error", "stage": "interrupted", "message": "中断"})
-        emit({"type": "done", "ok": False})
+        emit({"type": "done", "ok": False, "reason": "中断"})
         return 130
 
 
